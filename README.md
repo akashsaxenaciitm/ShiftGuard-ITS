@@ -89,6 +89,7 @@ python scripts/stress_statistical_tests.py
 
 # 6. Efficiency
 python scripts/benchmark_efficiency.py --models staeformer shiftguard
+python scripts/plot_efficiency_tradeoff.py
 ```
 
 Every number in the manuscript is generated from the stored results in

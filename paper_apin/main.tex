@@ -9,8 +9,10 @@
 \usepackage{placeins}
 \usepackage{tikz,pgfplots}
 \usepgfplotslibrary{groupplots}
-\usetikzlibrary{arrows.meta,positioning}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
 \pgfplotsset{compat=1.18}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
 \usepackage[nameinlink,capitalise]{cleveref}
 \setlength{\emergencystretch}{2em}
 \raggedbottom
@@ -684,135 +686,163 @@ because a low-error neural predictor does not automatically provide calibrated
 intervals, and a calibrated interval does not by itself specify when an ITS
 should act on or reject a complete network forecast.
 
-The forward path begins at block~1 with the latest $P\times N$ speed window,
-its intrinsic observation mask, calendar variables, and the sensor graph.
-During training, the structured-outage generator in block~T1 samples an outage
-family and severity and combines the resulting stress mask with the intrinsic
-mask. At deployment this branch is disabled: only genuinely available readings
-are used. Block~2 standardizes observed speeds with training-set statistics,
-zeros unavailable values only after standardization, and concatenates the
-binary mask so that missing readings cannot be confused with physical zero
-speed. Block~3 then combines a node-shared temporal encoder with node identity,
-time-of-day, and day-of-week embeddings to produce one latent state per sensor.
+The architecture has three stages, drawn as three bands in
+Figure~\ref{fig:method-overview}. Each block is labeled for reference: T for offline
+training, F for the forecaster, and D for online deployment. The forecaster
+(F1--F6) is the same network in training and deployment. Training (T1--T4) adds the
+structured-outage curriculum and the loss. Deployment (D1--D7) freezes the network
+and wraps its output with evidence gating, conformal calibration, and the
+release-or-abstain decision. Solid arrows carry information that is available at the
+forecast origin $t$, dashed arrows carry training-only signals, and dash-dotted
+arrows carry information that arrives only after the target of origin $t$ resolves.
 
-Spatial inference occurs in block~4. A distance- or correlation-derived static
-support and a learned adaptive support are fused, while each sender is weighted
-by the fraction of its history that remains observable. Three gated graph
-blocks exchange neighbor messages and retain a residual local path; therefore,
-the architecture can reduce reliance on graph messages when the most
-informative neighbors have failed. In parallel, block~5 summarizes the current
-origin using mean speed, speed dispersion, temporal variation, and mean sensor
-availability. A compact router maps these statistics to mixture weights for
-four output experts. Block~6 combines their residual location and positive
-scale estimates with persistence and a learned history skip, producing the
-$H\times N$ median forecast $\widehat{\mathbf{Y}}_t$ and raw scale
-$\mathbf{S}_t$.
+\emph{Forecaster.} Block~F1 holds the latest $P$-step speed window
+$\mathbf X_{t-P+1:t}\in\mathbb R^{P\times N}$, its observation mask $\mathbf M_t$,
+calendar features $C_t$, and the sensor graph $\mathcal G$. The mask-aware temporal
+encoder~F2 standardizes speeds with training-set statistics, sets unavailable cells
+to zero only after standardization, and concatenates the binary mask, so a missing
+reading cannot be mistaken for zero speed. A node-shared two-layer GELU perceptron
+maps each sensor's masked history to a 64-dimensional state, to which node,
+time-of-day, and day-of-week embeddings are added. Block~F3 applies three gated
+residual graph blocks over the row-normalized mixture of the two supports in
+block~F5: a static graph that keeps each sensor's twelve most correlated neighbors
+in the training data, and a learned adaptive graph. The residual path lets a node
+fall back on its own history when its neighbors are silent. In parallel, the regime
+router~F6 summarizes the origin by mean speed, speed dispersion, temporal variation,
+and mean sensor availability, and outputs weights over $K=4$ output experts. The
+Laplace head~F4 combines the experts' median residuals and positive scales with a
+persistence term and a learned history skip, yielding the $H\times N$ median
+forecast $\widehat{\mathbf Y}_t$ and scale $\mathbf S_t$. Missingness thus reaches
+the network through the mask channel and the router statistics only; the
+reliability-weighted variant, which also rescales graph messages by sender
+availability, is not part of the reference model
+(Section~\ref{sec:reference-selection}).
 
-The magenta training path explains how model parameters are learned. Observed
-target cells enter a masked Laplace negative log-likelihood in block~T2; missing
-targets never contribute to the loss. Gradients update the temporal encoder,
-graph supports, router, and probabilistic head jointly. The structured-outage
-curriculum changes the training distribution rather than repairing inputs with
-a separate imputation model. Consequently, the predictor learns to use the
-mask, surviving local history, and available graph context under independent,
-burst, and whole-node failures.
+\emph{Training.} For every mini-batch, the curriculum~T1 draws an outage family
+(independent cells, bursts, or whole nodes) and a severity
+$r\sim\mathcal U(0,0.4)$, and multiplies the resulting stress mask into
+$\mathbf M_t$ before F1. The observed future targets~T2 and their availability set
+$\Omega$ enter the masked Laplace negative log-likelihood~T3, so missing ground truth
+never contributes to the loss. The optimizer~T4 updates all network parameters
+$\theta$ jointly with AdamW, gradient clipping, and validation early stopping.
+Algorithm~\ref{alg:training} gives the procedure.
 
-The lower deployment path is frozen with respect to neural parameters. Before
-origin $t$ is issued, block~D1 contains only validation residuals and residuals
-from test origins whose targets have already resolved. Block~D2 converts these
-past normalized errors into pooled and node--horizon conformal quantiles and
-forms calibrated intervals around the current point forecast. Block~D3 reduces
-the interval tensor to an origin-level uncertainty score, compares it with a
-threshold certified on disjoint past origins, and either releases the complete
-network forecast or abstains. After the future target becomes observable, the
-new residual is appended to D1 for subsequent origins, as shown by the dashed
-feedback arrow. The target of the current origin is therefore unavailable to
-the forecaster, calibrator, and decision rule at decision time. This ordered
-data flow is the main leakage-control invariant and enables point accuracy,
-interval reliability, and selective risk to be audited separately.
+\emph{Deployment.} At origin $t$ the parameters are frozen and the curriculum is
+off, so only genuinely available readings enter F1. Evidence gating~D1 assigns each
+sensor a freshness level and blends the forecast with the historical profile~D5 using
+weights fitted on validation data. The prequential calibrator~D2 turns past
+normalized residuals into node--horizon and freshness-level conformal quantiles and
+forms intervals $[\mathbf L_t,\mathbf U_t]$. The certificate~D3 compares the mean
+interval width $u_t$ with a threshold $\hat\lambda$ that is certified, on disjoint
+past origins, to keep the failure rate within 10\%. The decision~D4 releases the
+complete $H\times N$ forecast or abstains to the profile~D5. The residual store~D6
+holds only validation residuals, residuals of earlier origins whose targets have
+resolved, and shadow-blinded residuals from working sensors. When the target of
+origin $t$ arrives (D7), its residual is appended to D6 for later origins. The
+target of the current origin is therefore never available to the forecaster,
+calibrator, or decision rule at decision time. This ordering is the leakage-control
+invariant of the system; Algorithm~\ref{alg:deployment} states it step by step.
 
 \begin{figure}[t]
   \centering
   \resizebox{\textwidth}{!}{%
   \begin{tikzpicture}[
-    x=1cm,y=1cm,
-    block/.style={draw,rounded corners,align=center,font=\scriptsize,
-      minimum height=11mm,minimum width=35mm,fill=blue!7},
-    support/.style={draw,rounded corners,align=center,font=\scriptsize,
-      minimum height=8mm,minimum width=25mm,fill=green!10},
-    graph/.style={block,fill=green!10},
-    prob/.style={block,fill=violet!10},
-    decision/.style={block,fill=orange!16},
-    train/.style={block,fill=magenta!11},
-    memory/.style={block,fill=gray!12},
-    flow/.style={-{Latex[length=2mm]},thick},
-    trainflow/.style={-{Latex[length=2mm]},thick,dashed,magenta!75!black},
-    feedback/.style={-{Latex[length=2mm]},thick,dash dot,orange!80!black},
-    label/.style={font=\small\bfseries,anchor=east}
+    x=1cm,y=1cm,font=\scriptsize,
+    box/.style={draw=black!70,rounded corners=2pt,align=center,text width=35mm,execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000},
+      minimum height=13mm,inner sep=2pt,fill=white},
+    fbox/.style={box,fill=blue!6},
+    gbox/.style={box,fill=green!8},
+    rbox/.style={box,fill=violet!8},
+    tbox/.style={box,fill=magenta!7},
+    dbox/.style={box,fill=orange!10},
+    mbox/.style={box,fill=gray!10},
+    flow/.style={-{Latex[length=1.8mm]},semithick},
+    tflow/.style={-{Latex[length=1.8mm]},semithick,dashed,magenta!70!black},
+    fback/.style={-{Latex[length=1.8mm]},semithick,dash dot,orange!75!black},
+    band/.style={rounded corners=4pt,inner sep=5pt},
+    bandlabel/.style={rotate=90,font=\scriptsize\bfseries,anchor=south}
   ]
-    \node[label] at (-2.1,0) {Forward inference};
-    \node[block] (input) at (0,0) {\textbf{1 Inputs}\\$\mathbf X_t,\mathbf M_t,C_t$\\sensor graph $\mathcal G$};
-    \node[block] (mask) at (4.4,0) {\textbf{2 Mask-aware preparation}\\training-set standardization\\masked speed + indicator};
-    \node[block] (temporal) at (8.8,0) {\textbf{3 Temporal/context encoder}\\history MLP + node identity\\time/day embeddings};
-    \node[graph] (graphblock) at (13.2,0) {\textbf{4 Graph propagation}\\support fusion + three\\gated residual blocks};
-    \draw[flow] (input) -- (mask);
-    \draw[flow] (mask) -- (temporal);
-    \draw[flow] (temporal) -- (graphblock);
-
-    \node[support] (static) at (10.0,-1.8) {static support $A^{(s)}$};
-    \node[support] (adaptive) at (13.2,-1.8) {adaptive support $A^{(a)}$};
-    \node[support,dashed,fill=gray!8] (reliability) at (16.4,-1.8) {reliability $r_{t,i}$\\(ablation variant only)};
-    % Each support uses its own orthogonal channel and a distinct graph-block
-    % anchor, preventing the converging arrows from crossing neighboring boxes.
-    \draw[flow] (static.north) -- ++(0,0.35)
-      -| ([xshift=-10mm]graphblock.south);
-    \draw[flow] (adaptive.north) -- (graphblock.south);
-    \draw[flow,dashed,gray] (reliability.north) -- ++(0,0.35)
-      -| ([xshift=10mm]graphblock.south);
-
-    \node[prob] (router) at (8.8,-3.8) {\textbf{5 Regime router}\\speed, variation, availability\\four expert weights $\pi_t$};
-    \node[prob] (head) at (13.2,-3.8) {\textbf{6 Probabilistic head}\\persistence + history skip\\$\widehat{\mathbf Y}_t,\mathbf S_t$};
-    % The router reads mask-aware origin statistics, whereas the graph state
-    % reaches the prediction head through a separate outer channel.
-    \draw[flow] (mask.south) -- ++(0,-3.25) -- (router.west);
-    \draw[flow] (graphblock.east) -- ++(3.6,0) -- ++(0,-2.8)
-      -| (head.north);
-    \draw[flow] (router) -- (head);
-
-    \node[label,magenta!75!black] at (-2.1,-6.6) {Training only};
-    \node[train] (augment) at (0,-6.6) {\textbf{T1 Outage curriculum}\\family + severity sampler\\independent/burst/node};
-    \node[train] (target) at (4.4,-6.6) {observed future targets\\$\mathbf Y_t,\mathbf O_t$\\intrinsic target mask};
-    \node[train] (loss) at (8.8,-6.6) {\textbf{T2 Masked Laplace NLL}\\location-scale learning\\observed cells only};
-    \node[train] (update) at (13.2,-6.6) {\textbf{Backpropagation}\\joint update of all\\neural parameters $\theta$};
-    \draw[trainflow] (augment.north) -- ++(0,1.0) -| (mask.south);
-    \draw[trainflow] (target) -- (loss);
-    \draw[trainflow] (head.south) -- ++(0,-0.65) -| (loss.north);
-    \draw[trainflow] (loss) -- (update);
-
-    \node[label,orange!80!black] at (-2.1,-9.7) {Deployment};
-    \node[memory] (store) at (0,-9.7) {\textbf{D1 Past-residual store}\\validation + resolved origins\\strictly earlier than $t$};
-    \node[decision] (conformal) at (4.4,-9.7) {\textbf{D2 Group conformalization}\\pooled/node--horizon quantiles\\intervals $[\mathbf L_t,\mathbf U_t]$};
-    \node[decision] (certificate) at (8.8,-9.7) {\textbf{D3 Origin risk certificate}\\mean width $u_t$ + risk bound\\certified threshold};
-    \node[decision] (action) at (13.2,-9.7) {\textbf{Operational output}\\release $H\!\times\!N$ forecast\\or abstain/fallback};
-    \node[memory] (resolved) at (13.2,-12.0) {target becomes available\\compute normalized residual};
-    \draw[flow] (head.east) -- (16.2,-3.8) -- (16.2,-8.3)
-      -- (4.4,-8.3) -- (conformal.north);
-    \draw[flow] (store) -- (conformal);
-    \draw[flow] (conformal) -- (certificate);
-    \draw[flow] (certificate) -- (action);
-    \draw[feedback] (action) -- (resolved);
-    \draw[feedback] (resolved.south) -- ++(0,-0.7) -| (store.south);
+    % ---------------- Training band ----------------
+    \node[tbox] (T1) at (0,0) {\textbf{T1 Outage curriculum}\\
+      independent / burst / node\\ $r\sim\mathcal U(0,0.4)$};
+    \node[tbox] (T2) at (4.1,0) {\textbf{T2 Observed targets}\\
+      $\mathbf Y_{t+1:t+H}$, cells $\Omega$};
+    \node[tbox] (T3) at (8.2,0) {\textbf{T3 Masked Laplace NLL}\\
+      $|Y-\hat Y|/S+\log 2S$ on $\Omega$};
+    \node[tbox] (T4) at (12.3,0) {\textbf{T4 Optimizer}\\
+      AdamW, early stopping};
+    % ---------------- Forecaster band ----------------
+    \node[fbox] (F1) at (0,-2.7) {\textbf{F1 Input window}\\
+      $\mathbf X_{t-P+1:t}$, $\mathbf M_t$, $C_t$, $\mathcal G$};
+    \node[fbox] (F2) at (4.1,-2.7) {\textbf{F2 Mask-aware encoder}\\
+      $[\mathbf X\odot\mathbf M,\mathbf M]\to$ GELU MLP\\ + node/time embeddings};
+    \node[gbox] (F3) at (8.2,-2.7) {\textbf{F3 Graph propagation}\\
+      3 gated residual blocks\\ on $\mathrm{norm}(A^{(s)}{+}A^{(a)})$};
+    \node[rbox] (F4) at (12.3,-2.7) {\textbf{F4 Laplace head}\\
+      persistence + skip + experts\\ $\Rightarrow\widehat{\mathbf Y}_t,\ \mathbf S_t$};
+    \node[gbox] (F5) at (8.2,-4.95) {\textbf{F5 Graph supports}\\
+      static: top-12 correlation\\ adaptive: learned};
+    \node[rbox] (F6) at (12.3,-4.95) {\textbf{F6 Regime router}\\
+      4 origin statistics\\ $\Rightarrow\pi_t$ over $K{=}4$ experts};
+    % ---------------- Deployment band ----------------
+    \node[dbox] (D1) at (0,-8.5) {\textbf{D1 Evidence gating}\\
+      fresh / recent / stale / blind\\ $w\widehat Y+(1-w)F$};
+    \node[dbox] (D2) at (4.1,-8.5) {\textbf{D2 Conformal intervals}\\
+      node--horizon, prequential\\ $\Rightarrow[\mathbf L_t,\mathbf U_t]$};
+    \node[dbox] (D3) at (8.2,-8.5) {\textbf{D3 Origin certificate}\\
+      $u_t\le\hat\lambda$?\\ Clopper--Pearson, 10\% risk};
+    \node[dbox] (D4) at (12.3,-8.5) {\textbf{D4 Decision}\\
+      release $H\times N$ forecast\\ or abstain to $F$};
+    \node[mbox] (D5) at (0,-10.75) {\textbf{D5 Profile $F$}\\
+      time-of-week mean\\ (training data)};
+    \node[mbox] (D6) at (6.15,-10.75) {\textbf{D6 Residual store}\\
+      residuals with $u<t$:\\ validation, resolved, shadow};
+    \node[mbox] (D7) at (12.3,-10.75) {\textbf{D7 Target resolves}\\
+      append residual $R_t$\\ to D6};
+    % ---------------- Bands ----------------
+    \begin{scope}[on background layer]
+      \node[band,fill=magenta!3,fit=(T1)(T4)] (BT) {};
+      \node[band,fill=blue!3,fit={(F1)(F4)(F5)(F6)(0,-6.35)}] (BF) {};
+      \node[band,fill=orange!4,fit=(D1)(D4)(D5)(D7)] (BD) {};
+    \end{scope}
+    \node[bandlabel,magenta!70!black] at (BT.west) {Training};
+    \node[bandlabel,blue!60!black] at (BF.west) {Forecaster $f_\theta$};
+    \node[bandlabel,orange!75!black] at (BD.west) {Deployment at $t$};
+    % ---------------- Forecaster arrows ----------------
+    \draw[flow] (F1) -- (F2);
+    \draw[flow] (F2) -- (F3);
+    \draw[flow] (F3) -- (F4);
+    \draw[flow] (F5) -- (F3);
+    \draw[flow] (F6) -- (F4);
+    \draw[flow] (F1.south) -- ++(0,-2.8) -| (F6.south);
+    % ---------------- Training arrows ----------------
+    \draw[tflow] (T1) -- node[right,font=\tiny,align=left]{stress mask\\$\mathbf M_t\odot\mathbf M^{\mathrm{str}}$} (F1);
+    \draw[tflow] (T2) -- (T3);
+    \draw[tflow] (F4.north) -- ++(0,0.55) -| ([xshift=8mm]T3.south);
+    \draw[tflow] (T3) -- (T4);
+    \draw[tflow] ([xshift=10mm]T4.south) -- node[right,font=\tiny]{update $\theta$} ([xshift=10mm]T4.south |- BF.north);
+    % ---------------- Deployment arrows ----------------
+    \draw[flow] (F4.east) -- ++(0.75,0) |- ([yshift=4.5mm]BD.north) -| (D1.north);
+    \draw[flow] (D1) -- (D2);
+    \draw[flow] (D2) -- (D3);
+    \draw[flow] (D3) -- (D4);
+    \draw[flow] (D5) -- (D1);
+    \draw[flow] (D6.north) -- ++(0,0.3) -| (D2.south);
+    \draw[flow] (D6.north) -- ++(0,0.3) -| (D3.south);
+    \draw[fback] (D4) -- (D7);
+    \draw[fback] (D7) -- (D6);
   \end{tikzpicture}}
-  \caption{Detailed ShiftGuard architecture and leakage-controlled data flow.
-  The blue/green/violet forward path produces node--horizon locations and
-  scales; the magenta path applies structured-outage training and masked
-  probabilistic loss; and the orange deployment path performs prequential
-  conformal calibration and origin-level release or abstention. The grey
-  dashed reliability input is used only by the reliability-weighted variant and is
-  disabled in the reference model. Solid arrows
-  denote current-origin information, dashed arrows denote training-only
-  operations, and dash-dotted arrows denote feedback available only after a
-  target has resolved.}
+  \caption{ShiftGuard architecture and leakage-controlled data flow. Training band
+  (T1--T4): structured-outage masks are applied to the inputs, and the network is
+  fitted by a masked Laplace likelihood on observed targets only. Forecaster band
+  (F1--F6): the network shared by training and deployment, whose mask-aware encoder,
+  gated graph propagation, and regime router feed a Laplace head that outputs a
+  median forecast and a scale for every sensor and horizon. Deployment band
+  (D1--D7): with parameters frozen, the forecast is evidence-gated by sensor
+  freshness, wrapped in prequential conformal intervals, and released or withheld
+  by an origin-level risk certificate; residuals are appended only after targets
+  resolve. Solid arrows: information available at origin $t$; dashed: training only;
+  dash-dotted: available only after the target resolves.}
   \label{fig:method-overview}
 \end{figure}
 \subsection{Mask-aware encoding and graph propagation}
@@ -914,6 +944,40 @@ procedure to be applied unchanged to the baselines in
 Section~\ref{sec:fair-comparison}. The no-augmentation and independent-only
 variants test the mechanism within ShiftGuard.
 
+
+\begin{algorithm}[t]
+\caption{Structured-outage training of a forecaster $f_\theta$}
+\label{alg:training}
+\begin{algorithmic}[1]
+\Require training origins $\mathcal D_{\mathrm{tr}}$, validation origins
+  $\mathcal D_{\mathrm{va}}$, maximum severity $r_{\max}=0.4$, patience $E_p$
+\Ensure trained parameters $\theta^\star$
+\State compute standardization statistics and the top-12 correlation support
+  $A^{(s)}$ from $\mathcal D_{\mathrm{tr}}$ only
+\State initialize $\theta$ (history skip $W_{\mathrm{skip}}=0$); $\ell^\star\gets\infty$
+\Repeat
+  \For{each mini-batch $(\mathbf X,\mathbf M,C,\mathbf Y,\Omega)\subset\mathcal D_{\mathrm{tr}}$}
+    \State draw $\phi\in\{\text{indep.},\text{burst},\text{node}\}$ uniformly; $r\sim\mathcal U(0,r_{\max})$
+    \State $\mathbf M^{\mathrm{str}}\gets\textsc{OutageMask}(\phi,r)$;\quad
+      $\widetilde{\mathbf M}\gets\mathbf M\odot\mathbf M^{\mathrm{str}}$
+      \Comment{natural gaps stay missing}
+    \State $(\widehat{\mathbf Y},\mathbf S)\gets f_\theta(\mathbf X\odot\widetilde{\mathbf M},
+      \widetilde{\mathbf M},C)$
+    \State $\mathcal L\gets|\Omega|^{-1}\sum_{(h,i)\in\Omega}
+      \bigl(|Y_{h,i}-\hat Y_{h,i}|/S_{h,i}+\log 2S_{h,i}\bigr)$
+    \State $\theta\gets\textsc{AdamW}(\theta,\nabla_\theta\mathcal L)$ with gradient clipping
+  \EndFor
+  \State $\ell\gets$ validation MAE of $f_\theta$ on $\mathcal D_{\mathrm{va}}$
+  \If{$\ell<\ell^\star$} $\ell^\star\gets\ell$;\ $\theta^\star\gets\theta$ \EndIf
+\Until{$\ell^\star$ has not improved for $E_p$ epochs}
+\State \Return $\theta^\star$
+\end{algorithmic}
+\end{algorithm}
+
+Algorithm~\ref{alg:training} summarizes the procedure. Its only inputs beyond the
+data are the outage generator and the loss, so it can wrap any forecaster that
+accepts a mask channel and returns a location and a scale.
+
 \subsection{Conformal risk control}
 \label{sec:evidence-gating-calibration-anchor}
 For a resolved calibration origin $u$, node--horizon nonconformity is
@@ -980,6 +1044,52 @@ outcomes in deployment, so their residuals cannot be observed directly.
 hidden for the whole input window and a further 15\% for a random suffix of it,
 the model is rerun, and the resulting residuals are scored once those sensors'
 readings arrive. No test outcome from a failed sensor enters calibration.
+
+
+\begin{algorithm}[t]
+\caption{Deployment at forecast origin $t$: evidence gating, prequential
+calibration, and certified release}
+\label{alg:deployment}
+\begin{algorithmic}[1]
+\Require frozen $f_{\theta^\star}$; profile $F$; gate weights $w_{\ell,h}$; residual
+  store $\mathcal R_t$ (validation, origins whose targets resolved before $t$, and
+  shadow-blinded residuals); risk limit $\alpha=0.10$, level $\delta=0.05$,
+  failure threshold $5$ mph
+\Ensure released forecast and intervals, or abstention
+\State $(\widehat{\mathbf Y}_t,\mathbf S_t)\gets f_{\theta^\star}(\mathbf X_t\odot\mathbf M_t,\mathbf M_t,C_t)$
+  \Comment{available readings only}
+\For{each sensor $i$}
+  \State $\ell_i\gets$ freshness of $i$ (fresh, recent, stale, or blind)
+  \State $\hat Y_{t,h,i}\gets w_{\ell_i,h}\hat Y_{t,h,i}+(1-w_{\ell_i,h})F_{t,h,i}$ for all $h$
+\EndFor
+\For{each node--horizon cell $(h,i)$}
+  \State $q_{h,i}\gets$ conformal quantile of past residuals in $\mathcal R_t$:
+    node--horizon, shrunk to pooled (Sec.~\ref{sec:evidence-gating-calibration-anchor}),
+    or per freshness level and horizon when gated (Sec.~\ref{sec:evidence-gating})
+  \State $[L_{t,h,i},U_{t,h,i}]\gets\hat Y_{t,h,i}\mp q_{h,i}S_{t,h,i}$
+\EndFor
+\State $u_t\gets(HN)^{-1}\sum_{h,i}(U_{t,h,i}-L_{t,h,i})$
+\State candidates $\Lambda\gets$ quantiles of $u_s$ over even-indexed past origins $s<t$
+\For{$\lambda\in\Lambda$ in decreasing order}
+  \State $k,n\gets$ failures ($e_s>5$ mph) and count among odd-indexed past origins with $u_s\le\lambda$
+  \If{$\textsc{ClopperPearsonUpper}(k,n,\delta/|\Lambda|)\le\alpha$}
+    $\hat\lambda\gets\lambda$; \textbf{break} \EndIf
+\EndFor
+\If{$\hat\lambda$ exists and $u_t\le\hat\lambda$}
+  \State \textbf{release} $(\widehat{\mathbf Y}_t,\mathbf L_t,\mathbf U_t)$
+\Else
+  \State \textbf{abstain}: issue the historical profile $F_t$
+\EndIf
+\State after $\mathbf Y_t$ resolves: $\mathcal R_{t+1}\gets\mathcal R_t\cup
+  \{|\mathbf Y_t-\widehat{\mathbf Y}_t|/\mathbf S_t \text{ on observed cells}\}$
+  \Comment{never before}
+\end{algorithmic}
+\end{algorithm}
+
+Algorithm~\ref{alg:deployment} lists the deployment steps in the order they run.
+Every quantity it uses at origin $t$ is computed from information dated before $t$
+or from the current input window, which is what makes the protocol of
+Section~\ref{sec:deployment-protocol} feasible in an operating traffic management center.
 
 \section{Experimental design}
 \subsection{Datasets and leakage control}
@@ -1166,33 +1276,7 @@ registered seeds complete; partial runs are omitted.
   \resizebox{\textwidth}{!}{\input{generated_headline.tex}}
 \end{table}
 
-\begin{figure}[t]
-  \centering
-  \begin{tikzpicture}
-    \begin{groupplot}[
-      group style={group size=2 by 1,horizontal sep=1.0cm},
-      ybar,width=0.47\textwidth,height=0.30\textwidth,
-      symbolic x coords={ShiftGuard,STAEformer,STID,DCRNN,GraphWaveNet,AGCRN},
-      xtick=data,x tick label style={rotate=35,anchor=east,font=\scriptsize},
-      nodes near coords,nodes near coords style={font=\tiny,rotate=90,anchor=west},
-      ymin=0,grid=major,enlarge x limits=0.08]
-      \nextgroupplot[title={METR-LA},ylabel={Clean-test MAE (mph)},ymax=3.65]
-        \addplot[fill=blue!55] coordinates {
-          (ShiftGuard,3.004) (STAEformer,3.032) (STID,3.273)
-          (DCRNN,3.247) (GraphWaveNet,3.285) (AGCRN,3.343)};
-      \nextgroupplot[title={PEMS-BAY},ymax=1.90]
-        \addplot[fill=teal!55] coordinates {
-          (ShiftGuard,1.590) (STAEformer,1.577) (STID,1.664)
-          (DCRNN,1.683) (GraphWaveNet,1.720) (AGCRN,1.731)};
-    \end{groupplot}
-  \end{tikzpicture}
-  \caption{Clean-test comparison chart for the strongest locally reproduced
-  neural baselines. ShiftGuard is slightly more accurate than STAEformer on
-  METR-LA but does not achieve clean-data SOTA on PEMS-BAY.}
-  \label{fig:clean-comparison}
-\end{figure}
-
-Figure~\ref{fig:clean-comparison} makes the clean-data ranking explicit. On
+Table~\ref{tab:local-headline} gives the clean-data ranking. On
 METR-LA, ShiftGuard improves on STAEformer by 0.028 mph in pooled MAE (3.004
 versus 3.032), and both improve on the next group of graph baselines. On
 PEMS-BAY, STAEformer leads ShiftGuard by 0.013 mph; STID and DCRNN remain close
@@ -1277,6 +1361,45 @@ that has lost a sensor's history gains little over its calendar average. ShiftGu
 intervals also cover these cells better: 0.878 and 0.818, against 0.825 and 0.558
 for STAEformer.
 
+Figure~\ref{fig:dep-severity} varies the share of failed sensors within each
+simulated family: 10\% and 30\% for sensor and region outages and 10\% and 15\% for
+hub outages, with the native series as the zero point. ShiftGuard degrades slowly. On
+METR-LA its MAE rises from 3.004 mph to 3.095 mph under 30\% sensor outages and to
+3.454 mph under 30\% region outages; on PEMS-BAY it rises from 1.590 mph to 1.771 and
+1.979 mph. For STAEformer the same outages raise MAE 1.7 to 6.7 times as much,
+reaching 3.622 and 3.802 mph on METR-LA and 2.452 and 2.812 mph on PEMS-BAY.
+Calibration separates the models further. ShiftGuard's coverage stays within 0.010 of
+the 0.90 target at every severity, whereas STAEformer's falls to 0.875 on METR-LA and
+0.808 on PEMS-BAY. Contiguous region outages are the hardest family for both models,
+consistent with the loss of all nearby graph evidence at once.
+
+Marginal coverage can hide failures in the traffic states that matter most to
+operators. Figure~\ref{fig:dep-regime} therefore breaks coverage down by traffic
+regime over the five outage scenarios. ShiftGuard covers 0.887--0.901 of outcomes in
+every regime on both datasets. STAEformer over-covers free flow on METR-LA (0.915)
+and under-covers mid-speed and transition traffic, where congestion forms and
+dissipates: 0.806 and 0.839 on METR-LA and 0.692 and 0.709 on PEMS-BAY. The
+severity and regime analyses are descriptive and were not among the registered
+hypotheses.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{dep_severity.pdf}
+  \caption{Response to outage severity, averaged over five seeds with feasible
+  calibration. Top: MAE; bottom: interval coverage against the 0.90 target (dashed).
+  Zero corresponds to the native scenario; hub outages are evaluated at 10\% and
+  15\% of sensors.}
+  \label{fig:dep-severity}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\linewidth]{dep_regime.pdf}
+  \caption{Interval coverage by traffic regime, pooled over the five outage scenarios
+  and five seeds with feasible calibration. The dashed line marks the 0.90 target.}
+  \label{fig:dep-regime}
+\end{figure}
+
 Figure~\ref{fig:dep-policy} shows the operational result. ShiftGuard releases 97.3\%
 and 99.7\% of forecasts with 8.2\% and 1.6\% failure. STAEformer releases 42.5\% with
 18.8\% failure on METR-LA and everything with 6.6\% failure on PEMS-BAY. The limit
@@ -1292,7 +1415,7 @@ overlapping, dependent origins and should not be read as a strong guarantee.
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=\columnwidth]{dep_policy.pdf}
+  \includegraphics[width=\linewidth]{dep_policy.pdf}
   \caption{Forecasts released against failure among those released, with feasible
   calibration, averaged over the five outage scenarios and five seeds.}
   \label{fig:dep-policy}
@@ -1331,7 +1454,7 @@ and 0.004 mph on average.
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=\columnwidth]{dep_freshness.pdf}
+  \includegraphics[width=0.92\linewidth]{dep_freshness.pdf}
   \caption{ShiftGuard by data freshness: MAE before and after evidence gating (top) and
   evidence-gated interval coverage against the 0.90 target (bottom), on
   gating-confirmatory seeds.}
@@ -1412,9 +1535,10 @@ locating its robustness in the training distribution rather than in its modules.
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=\columnwidth]{dep_ablation.pdf}
-  \caption{Change in outage MAE when one component of ShiftGuard is changed; positive
-  values mean the change hurts.}
+  \includegraphics[width=0.92\linewidth]{dep_ablation.pdf}
+  \caption{Ablation of ShiftGuard: change in mean outage MAE relative to the full
+  model when one component is removed or replaced, over the five outage scenarios and
+  five seeds with feasible calibration. Positive values mean the change hurts.}
   \label{fig:dep-ablation}
 \end{figure}
 
@@ -1489,38 +1613,26 @@ reports the principal local efficiency controls.
   \resizebox{0.90\columnwidth}{!}{\input{generated_efficiency.tex}}
 \end{table}
 
-\begin{figure}[!htbp]
+\begin{figure}[t]
   \centering
-  \begin{tikzpicture}
-    \begin{groupplot}[
-      group style={group size=2 by 1,horizontal sep=1.3cm},
-      ybar,width=0.42\textwidth,height=0.25\textwidth,
-      symbolic x coords={METR,PEMS},xtick=data,grid=major,enlarge x limits=0.28,
-      legend style={font=\small,at={(1.06,-0.20)},anchor=north,legend columns=2}]
-      \nextgroupplot[title={Model size},ylabel={Parameters (millions)},ymax=1.55]
-        \addplot[fill=blue!60] coordinates {(METR,0.089) (PEMS,0.100)};
-        \addlegendentry{ShiftGuard}
-        \addplot[fill=red!55] coordinates {(METR,1.259) (PEMS,1.372)};
-        \addlegendentry{STAEformer}
-      \nextgroupplot[title={Batch-eight throughput (samples/s)},ylabel={},ymax=4800]
-        \addplot[fill=blue!60] coordinates {(METR,4211) (PEMS,4235)};
-        \addplot[fill=red!55] coordinates {(METR,507) (PEMS,271)};
-    \end{groupplot}
-  \end{tikzpicture}
-  \caption{Efficiency comparison with the strongest local transformer.
-  ShiftGuard uses 13.7--14.1 times fewer parameters and provides 8.3--15.6
-  times higher batch-eight throughput on the disclosed GPU.}
+  \includegraphics[width=\linewidth]{efficiency_tradeoff.pdf}
+  \caption{Accuracy--efficiency trade-off: mean outage MAE under the deployment-feasible protocol
+  against batch-eight GPU throughput (log scale), with parameter counts. Lower and further right
+  is better. ShiftGuard uses 13.7--14.1 times fewer parameters than STAEformer and has 8.3--15.6
+  times its throughput.}
   \label{fig:efficiency-tradeoff}
 \end{figure}
 
-Figure~\ref{fig:efficiency-tradeoff} complements the error tables with resource
-cost. ShiftGuard is roughly fourteen times smaller than STAEformer and uses
+Figure~\ref{fig:efficiency-tradeoff} places accuracy and resource cost on one chart.
+ShiftGuard is roughly fourteen times smaller than STAEformer and uses
 about one fifth to one eighth of its batch-eight allocated GPU memory. The
 advantage is especially large on PEMS-BAY, where the spatial attention axis
 contains 325 sensors. STID and Graph WaveNet remain faster than ShiftGuard in
 the local benchmark, so ShiftGuard is not an absolute efficiency SOTA. Its
 claim is instead a favorable joint operating point: substantially lower outage
-error than those compact baselines while using far fewer resources.
+error than those compact baselines while using far fewer resources. In
+Figure~\ref{fig:efficiency-tradeoff} it is the most accurate model on both datasets and is
+faster than both DCRNN and STAEformer.
 
 \FloatBarrier
 \section{Discussion}
@@ -1537,7 +1649,11 @@ contains.
 \textbf{RQ2: subgroup interval reliability.} Under feasible feedback, ShiftGuard's
 marginal coverage is 0.897 and 0.891, and blind-sensor coverage is 0.878 and 0.818
 against 0.825 and 0.558 for STAEformer. Evidence gating with shadow calibration
-moves blind coverage closer to 0.90 (H3). Coverage remains below target at blind
+moves blind coverage closer to 0.90 (H3). Across traffic regimes ShiftGuard's coverage
+stays between 0.887 and 0.901, whereas STAEformer under-covers mid-speed and
+transition traffic (Figure~\ref{fig:dep-regime}), and ShiftGuard's coverage stays
+within 0.010 of target as outage severity grows (Figure~\ref{fig:dep-severity}).
+Coverage remains below target at blind
 PEMS-BAY sensors, so the problem is reduced, not solved.
 
 \textbf{RQ3: selective risk.} The controller keeps average failure below the 10\% limit for

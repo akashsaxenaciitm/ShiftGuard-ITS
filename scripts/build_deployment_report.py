@@ -348,8 +348,21 @@ def bars(axis, groups, series, width=0.8):
     axis.grid(axis="x", visible=False)
 
 
+WIDTH = 5.0  # inches; equals the printed text width, so fonts appear at true size.
+SEVERITY = {
+    "Sensor": ("sensor_s10", "sensor_s30", (10, 30)),
+    "Region": ("region_s10", "region_s30", (10, 30)),
+    "Hub": ("hub_s10", "hub_s15", (10, 15)),
+}
+REGIMES = (("free", "Free flow"), ("stable_mid", "Mid-speed"), ("transition", "Transition"))
+
+
+def seed_runs(runs: dict, dataset: str, model: str, seeds=None) -> list[dict]:
+    return [runs[k] for k in sorted(runs) if k[:2] == (dataset, model) and (seeds is None or k[2] in seeds)]
+
+
 def figure_scenarios(frame) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.5))
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 2.25))
     for axis, dataset in zip(axes, DATASETS):
         shared = finished_seeds(frame, dataset, REFERENCE_MODEL) & finished_seeds(frame, dataset, "staeformer")
         values = {
@@ -361,16 +374,17 @@ def figure_scenarios(frame) -> None:
             ("ShiftGuard", BLUE, values[REFERENCE_MODEL]), ("STAEformer", ORANGE, values["staeformer"]),
             ("Historical profile", MUTED, profile),
         ])
-        axis.set_title(dataset, fontsize=9)
-        axis.tick_params(axis="x", labelrotation=30, labelsize=7)
+        axis.set_title(dataset, fontsize=8)
+        axis.tick_params(axis="x", labelsize=6.5)
+        plt.setp(axis.get_xticklabels(), rotation=35, ha="right", rotation_mode="anchor")
     axes[0].set_ylabel("MAE (mph)")
-    axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.32), ncols=3)
+    axes[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.42), ncols=3)
     fig.savefig(FIGURES / "dep_scenarios.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
 def figure_policy(frame) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.6))
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 2.3))
     models = ((REFERENCE_MODEL, BLUE), ("staeformer", ORANGE), ("stid", AQUA), ("dcrnn", YELLOW))
     for axis, dataset in zip(axes, DATASETS):
         points = []
@@ -379,30 +393,29 @@ def figure_policy(frame) -> None:
         for model, color in models:
             item = summarize(frame, dataset, model)
             x, y = 100 * item[f"{ARM}|retained"], 100 * item[f"{ARM}|failure_released"]
-            axis.scatter(x, y, s=34, color=color, edgecolor="white", linewidth=0.8, zorder=3, label=LABELS[model])
+            axis.scatter(x, y, s=30, color=color, edgecolor="white", linewidth=0.8, zorder=3, label=LABELS[model])
             points.append((x, y, LABELS[model]))
-        # Direct labels; models at the same spot share one so none is hidden.
         while points:
             x, y, name = points.pop()
             near = [p for p in points if abs(p[0] - x) < 4 and abs(p[1] - y) < 0.06 * top]
             points = [p for p in points if p not in near]
             text = " / ".join([p[2] for p in near] + [name])
             left = x > 50
-            axis.annotate(text, (x, y), xytext=(-6 if left else 6, 0), textcoords="offset points",
-                          ha="right" if left else "left", va="center", fontsize=7)
+            axis.annotate(text, (x, y), xytext=(-5 if left else 5, 0), textcoords="offset points",
+                          ha="right" if left else "left", va="center", fontsize=6.5)
         axis.axhline(10, color=MUTED, linewidth=0.9, linestyle="--", zorder=2)
-        axis.annotate("10% risk limit", (2, 10), xytext=(0, 2), textcoords="offset points", fontsize=7, color=MUTED)
+        axis.annotate("10% risk limit", (2, 10), xytext=(0, 2), textcoords="offset points", fontsize=6.5, color=MUTED)
         axis.set_xlim(0, 104)
         axis.set_xlabel("Forecasts released (%)")
-        axis.set_title(dataset, fontsize=9)
+        axis.set_title(dataset, fontsize=8)
     axes[0].set_ylabel("Failure among released (%)")
-    axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.2), ncols=4)
+    axes[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.27), ncols=4)
     fig.savefig(FIGURES / "dep_policy.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
 def figure_recipe(recipe: pd.DataFrame) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.5))
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 2.3))
     forms = [form for _, form in FORMS]
     for axis, dataset in zip(axes, DATASETS):
         block = recipe[recipe.Dataset == dataset]
@@ -413,35 +426,38 @@ def figure_recipe(recipe: pd.DataFrame) -> None:
             series.append((form, color, [lookup.get(name, np.nan) for name in names]))
         bars(axis, names, series)
         axis.axhline(0, color=BLUE, linewidth=1.2, label="ShiftGuard")
-        axis.set_title(dataset, fontsize=9)
-        axis.tick_params(axis="x", labelsize=7, labelrotation=25)
+        axis.set_title(dataset, fontsize=8)
+        axis.tick_params(axis="x", labelsize=6.5)
+        plt.setp(axis.get_xticklabels(), rotation=35, ha="right", rotation_mode="anchor")
     axes[0].set_ylabel("MAE minus ShiftGuard (mph)")
-    axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.24), ncols=4)
+    axes[0].legend(loc="upper center", bbox_to_anchor=(1.1, -0.36), ncols=4)
     fig.savefig(FIGURES / "dep_recipe.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
 def figure_ablation(ablation: pd.DataFrame) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.5), sharey=True)
+    """One panel; both datasets side by side per variant, so the figure stays short."""
+
     order = [LABELS[name] for name in ABLATIONS]
-    for axis, dataset in zip(axes, DATASETS):
+    fig, axis = plt.subplots(figsize=(WIDTH, 2.2))
+    rows = np.arange(len(order))
+    for offset, dataset, color in ((-0.19, DATASETS[0], BLUE), (0.19, DATASETS[1], AQUA)):
         lookup = ablation[ablation.Dataset == dataset].set_index("Variant")["Delta MAE"]
         values = [lookup.get(name, np.nan) for name in order]
-        axis.barh(np.arange(len(order)), values, 0.62, color=BLUE, edgecolor="white", linewidth=0.8)
-        axis.axvline(0, color=MUTED, linewidth=0.9)
-        axis.set_yticks(np.arange(len(order)), order)
-        axis.grid(axis="y", visible=False)
-        axis.set_title(dataset, fontsize=9)
-        axis.set_xlabel("Change in outage MAE (mph)")
-    axes[0].invert_yaxis()  # The panels share this axis, so flip it once.
-    fig.tight_layout()
+        axis.barh(rows + offset, values, 0.36, color=color, edgecolor="white", linewidth=0.6, label=dataset)
+    axis.axvline(0, color=MUTED, linewidth=0.9)
+    axis.set_yticks(rows, order)
+    axis.invert_yaxis()
+    axis.grid(axis="y", visible=False)
+    axis.set_xlabel("Change in outage MAE relative to ShiftGuard (mph)")
+    axis.legend(loc="lower right")
     fig.savefig(FIGURES / "dep_ablation.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
 def figure_freshness(runs: dict) -> None:
     levels = ("fresh", "recent", "stale", "blind")
-    fig, axes = plt.subplots(2, 2, figsize=(6.8, 3.7), sharex=True)
+    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, 3.0), sharex=True)
     for column, dataset in enumerate(DATASETS):
         keys = [k for k in runs if k[:2] == (dataset, REFERENCE_MODEL) and confirmatory_for_gating(dataset, k[2])]
         collect = {field: {level: [] for level in levels} for field in ("mae_model", "mae_gated", "coverage")}
@@ -455,16 +471,73 @@ def figure_freshness(runs: dict) -> None:
         mean = {f: [np.mean(v[level]) if v[level] else np.nan for level in levels] for f, v in collect.items()}
         names = [level.capitalize() for level in levels]
         bars(axes[0, column], names, [("Model only", ORANGE, mean["mae_model"]), ("Evidence gated", BLUE, mean["mae_gated"])])
-        axes[0, column].set_title(dataset, fontsize=9)
+        axes[0, column].set_title(dataset, fontsize=8)
         bars(axes[1, column], names, [("Evidence-gated intervals", BLUE, mean["coverage"])], width=0.45)
         axes[1, column].axhline(0.9, color=MUTED, linewidth=0.9, linestyle="--")
         axes[1, column].set_ylim(0, 1)
+        axes[1, column].tick_params(axis="x", labelsize=6.5)
     axes[0, 0].set_ylabel("MAE (mph)")
     axes[1, 0].set_ylabel("Interval coverage")
-    axes[0, 0].legend(loc="upper center", bbox_to_anchor=(1.05, 1.32), ncols=2)
-    axes[1, 0].annotate("0.90 target", (-0.4, 0.9), xytext=(0, 2), textcoords="offset points", fontsize=7, color=MUTED)
+    axes[0, 0].legend(loc="lower center", bbox_to_anchor=(1.1, 1.12), ncols=2)
+    axes[1, 0].annotate("0.90 target", (-0.4, 0.9), xytext=(0, 2), textcoords="offset points", fontsize=6.5, color=MUTED)
     fig.tight_layout()
     fig.savefig(FIGURES / "dep_freshness.pdf", bbox_inches="tight")
+    plt.close(fig)
+
+
+def figure_severity(runs: dict) -> None:
+    """MAE and interval coverage as outage severity grows, per outage family."""
+
+    markers = {"Sensor": "o", "Region": "s", "Hub": "^"}
+    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, 3.3), sharex=True)
+    for column, dataset in enumerate(DATASETS):
+        for model, color in ((REFERENCE_MODEL, BLUE), ("staeformer", ORANGE)):
+            items = seed_runs(runs, dataset, model)
+            for family, (low, high, levels) in SEVERITY.items():
+                if not all(low in r and high in r for r in items):
+                    continue
+                x = (0, *levels)
+                mae = [np.mean([r[s]["mae"] for r in items]) for s in ("native", low, high)]
+                cov = [np.mean([r[s]["arms"][ARM]["coverage"]["coverage"] for r in items]) for s in ("native", low, high)]
+                style = dict(color=color, marker=markers[family], markersize=3.5, linewidth=1.1)
+                axes[0, column].plot(x, mae, **style)
+                axes[1, column].plot(x, cov, **style)
+        axes[0, column].set_title(dataset, fontsize=8)
+        axes[1, column].axhline(0.9, color=MUTED, linewidth=0.9, linestyle="--")
+        axes[1, column].set_xlabel("Sensors in outage (%)")
+        axes[1, column].set_xticks((0, 10, 15, 30))
+    axes[0, 0].set_ylabel("MAE (mph)")
+    axes[1, 0].set_ylabel("Interval coverage")
+    handles = [plt.Line2D([], [], color=BLUE, linewidth=1.1, label="ShiftGuard"),
+               plt.Line2D([], [], color=ORANGE, linewidth=1.1, label="STAEformer")]
+    handles += [plt.Line2D([], [], color=MUTED, marker=m, linestyle="none", markersize=3.5, label=f"{f} outage")
+                for f, m in markers.items()]
+    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncols=5)
+    fig.tight_layout()
+    fig.savefig(FIGURES / "dep_severity.pdf", bbox_inches="tight")
+    plt.close(fig)
+
+
+def figure_regime(runs: dict) -> None:
+    """Interval coverage within traffic regimes, pooled over the five outage scenarios."""
+
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 2.0), sharey=True)
+    for axis, dataset in zip(axes, DATASETS):
+        series = []
+        for model, color in ((REFERENCE_MODEL, BLUE), ("staeformer", ORANGE)):
+            items = seed_runs(runs, dataset, model)
+            values = [np.mean([r[s]["arms"][ARM]["regime_coverage"][key] for r in items for s in OUTAGES])
+                      for key, _ in REGIMES]
+            series.append((LABELS.get(model, "ShiftGuard"), color, values))
+        bars(axis, [name for _, name in REGIMES], series, width=0.6)
+        axis.axhline(0.9, color=MUTED, linewidth=0.9, linestyle="--")
+        axis.set_ylim(0.5, 1.0)
+        axis.tick_params(axis="x", labelsize=6.5)
+        axis.set_title(dataset, fontsize=8)
+    axes[0].set_ylabel("Interval coverage")
+    axes[0].annotate("0.90 target", (-0.45, 0.9), xytext=(0, 2), textcoords="offset points", fontsize=6.5, color=MUTED)
+    axes[0].legend(loc="upper center", bbox_to_anchor=(1.05, -0.18), ncols=2)
+    fig.savefig(FIGURES / "dep_regime.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -514,6 +587,8 @@ def main() -> None:
     figure_recipe(recipe)
     figure_ablation(ablation)
     figure_freshness(runs)
+    figure_severity(runs)
+    figure_regime(runs)
     missing = status(frame)
     note = (
         "" if not missing
